@@ -50,14 +50,22 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
 
 @protocol DKFeedTableAutoNextHooks <NSObject>
 - (void)scrollToNextVideo;
+- (BOOL)isScrolledAutomatically;
 @end
 
 @protocol DKFeedAwemeIDHooks <NSObject>
 - (NSString *)itemID;
 @end
 
+@protocol DKFeedAwemeLiveHooks <NSObject>
+- (BOOL)isLive;
+- (NSString *)liveId;
+@end
+
 static char kDKFeedAutoPlayKickKey;
 static __weak UIViewController *gDKFeedAutoPlayController;
+static NSString *gDKFeedAutoPlayHandledLiveID;
+static CFAbsoluteTime gDKFeedAutoPlayLastLiveKick;
 
 static UIViewController *DKFeedAutoPlayFindVC(UIViewController *from, Class target) {
     if (!target) return nil;
@@ -78,6 +86,31 @@ static NSString *DKFeedAutoPlayItemID(id aweme) {
     if (!aweme || ![aweme respondsToSelector:@selector(itemID)]) return nil;
     id value = [(id<DKFeedAwemeIDHooks>)aweme itemID];
     return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+static NSString *DKFeedAutoPlayLiveID(id aweme) {
+    if (!aweme) return nil;
+    if ([aweme respondsToSelector:@selector(liveId)]) {
+        id value = [(id<DKFeedAwemeLiveHooks>)aweme liveId];
+        if ([value isKindOfClass:NSString.class] && [value length] > 0) return value;
+    }
+    NSString *itemID = DKFeedAutoPlayItemID(aweme);
+    if (itemID.length > 0) return itemID;
+    return [NSString stringWithFormat:@"%p", aweme];
+}
+
+static BOOL DKFeedAutoPlayScrollNext(UIViewController *controller) {
+    if (!controller) return NO;
+    id<DKFeedAutoPlayControllerHooks> hooks = (id<DKFeedAutoPlayControllerHooks>)controller;
+    if ([hooks respondsToSelector:@selector(autoPlayScrollToNext)] && [hooks autoPlayScrollToNext]) {
+        return YES;
+    }
+    UIViewController *table = DKFeedAutoPlayFindVC(controller, NSClassFromString(@"AWEFeedTableViewController"));
+    if (table && [table respondsToSelector:@selector(scrollToNextVideo)]) {
+        [(id<DKFeedTableAutoNextHooks>)table scrollToNextVideo];
+        return YES;
+    }
+    return NO;
 }
 
 // 原生自动连播的收尾动作：先让它自己翻页；如果它没翻，再直接调 feed 的 scrollToNextVideo。
@@ -114,7 +147,7 @@ static void DKFeedAutoPlayKick(UIViewController *playerVC) {
     __weak UIViewController *weakController = controller;
     __weak UIViewController *weakTable = table;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!DKFeedAutoPlayOn()) return;
         UIViewController *c = weakController;
         UIViewController *t = weakTable;
@@ -133,18 +166,59 @@ static void DKFeedAutoPlayKick(UIViewController *playerVC) {
                 else changed = (after != nil && after != beforeAweme);
             }
             if (changed) return;
+            if (t && [t respondsToSelector:@selector(isScrolledAutomatically)] && [(id<DKFeedTableAutoNextHooks>)t isScrolledAutomatically]) return;
 
-            if ([h respondsToSelector:@selector(autoPlayScrollToNext)]) {
-                if (![h autoPlayScrollToNext] && t && [t respondsToSelector:@selector(scrollToNextVideo)]) {
-                    [(id<DKFeedTableAutoNextHooks>)t scrollToNextVideo];
-                }
-                return;
-            }
+            DKFeedAutoPlayScrollNext(c);
+            return;
         }
 
         if (t && [t respondsToSelector:@selector(scrollToNextVideo)]) {
             [(id<DKFeedTableAutoNextHooks>)t scrollToNextVideo];
         }
+    });
+}
+
+// 直播没有“播完”回调：定时检查当前作品是否为直播，是就跳过。
+static void DKFeedAutoPlayCheckLive(void) {
+    if (!DKFeedAutoPlayOn()) {
+        gDKFeedAutoPlayHandledLiveID = nil;
+        return;
+    }
+    UIViewController *controller = gDKFeedAutoPlayController;
+    if (![controller isKindOfClass:UIViewController.class] || !controller.view.window) return;
+    if (controller.view.hidden || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+
+    id<DKFeedAutoPlayControllerHooks> hooks = (id<DKFeedAutoPlayControllerHooks>)controller;
+    if (![hooks respondsToSelector:@selector(getCurrentAweme)]) return;
+    id aweme = [hooks getCurrentAweme];
+    if (!aweme || ![aweme respondsToSelector:@selector(isLive)] || ![(id<DKFeedAwemeLiveHooks>)aweme isLive]) {
+        gDKFeedAutoPlayHandledLiveID = nil;
+        return;
+    }
+
+    NSString *liveID = DKFeedAutoPlayLiveID(aweme);
+    if (!liveID || [liveID isEqualToString:gDKFeedAutoPlayHandledLiveID]) return;
+    gDKFeedAutoPlayHandledLiveID = [liveID copy];
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gDKFeedAutoPlayLastLiveKick < 0.6) return;
+    gDKFeedAutoPlayLastLiveKick = now;
+
+    __weak UIViewController *weakController = controller;
+    NSString *expectedID = [liveID copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!DKFeedAutoPlayOn()) return;
+        UIViewController *c = weakController;
+        if (!c || !c.view.window) return;
+        id<DKFeedAutoPlayControllerHooks> h = (id<DKFeedAutoPlayControllerHooks>)c;
+        if (![h respondsToSelector:@selector(getCurrentAweme)]) return;
+        id current = [h getCurrentAweme];
+        if (!current || ![current respondsToSelector:@selector(isLive)] || ![(id<DKFeedAwemeLiveHooks>)current isLive]) return;
+        NSString *currentID = DKFeedAutoPlayLiveID(current);
+        if (currentID && expectedID && ![currentID isEqualToString:expectedID]) return;
+        if ([h respondsToSelector:@selector(checkIsUserInteracting)] && [h checkIsUserInteracting]) return;
+        if ([h respondsToSelector:@selector(checkIsOtherPopupsShow)] && [h checkIsOtherPopupsShow]) return;
+        DKFeedAutoPlayScrollNext(c);
     });
 }
 
@@ -265,4 +339,10 @@ static void DKFeedAutoPlayKick(UIViewController *playerVC) {
 
     Class loop = NSClassFromString(@"AWEPlayVideoViewController");
     if (class_getInstanceMethod(loop, @selector(playerWillLoopPlaying:))) %init(DKFeedAutoPlayLoop);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:YES block:^(NSTimer *timer) {
+            DKFeedAutoPlayCheckLive();
+        }];
+    });
 }
