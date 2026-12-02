@@ -1,0 +1,117 @@
+// DKFeedAutoPlay.xm — 播完自动下一个：接管抖音原生「自动连播」的各层开关判定。
+// 41.3.0 实测类名与签名：
+//   AWEFeedIPhoneAutoPlayManager  -isAutoPlayOpen / -autoPlayEnable / -autoPlayEnableWithReferString:
+//   AWEFeedAutoPlayController     -shouldAutoPlayNextWithSupplementFilter: / -playEnvironmentFilterWithPlaybackProgressCheck:
+//   AWEAwemeInnerIPhoneAutoPlayController -blockAutoPlayInPureMode（纯净模式拦截）
+//   AWEFeedModuleService          -getFeedIphoneAutoPlayState
+
+#import "DouyinHeaders.h"
+#import "DKKeys.h"
+#import "DKSettings.h"
+#import "DKUtils.h"
+#import <objc/runtime.h>
+
+@class AWEFeedIPhoneAutoPlayManager;
+@class AWEFeedModuleService;
+@class AWEFeedAutoPlayController;
+@class AWEAwemeInnerIPhoneAutoPlayController;
+@class AWEAwemeDetailContainerPlayControlConfig;
+@class AWEDetailFeedAutoNextContainer;
+
+static BOOL DKFeedAutoPlayOn(void) {
+    return DKPrefBool(DKKeyFeedAutoPlay);
+}
+
+// 只接管返回 BOOL 的判定方法，避免版本差异导致签名不符时挂错。
+static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) return NO;
+    char type[8] = {0};
+    method_getReturnType(method, type, sizeof(type));
+    return type[0] == 'B' || type[0] == 'c';
+}
+
+// 首页推荐 / 搜索：自动连播的总开关与入口判定。
+%group DKFeedAutoPlayManager
+%hook AWEFeedIPhoneAutoPlayManager
+- (BOOL)isAutoPlayOpen { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)autoPlayEnable { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)autoPlayEnableWithReferString:(id)referString { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)inherentStateIfNeed { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)homepageMediumEnable { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)getFeedIphoneAutoPlayState { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+%group DKFeedAutoPlayModule
+%hook AWEFeedModuleService
+- (BOOL)getFeedIphoneAutoPlayState { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+// 41.3 新增的补充过滤：播放环境、进度、iPhone 补充策略，直接放行。
+%group DKFeedAutoPlayFilter
+%hook AWEFeedAutoPlayController
+- (BOOL)shouldAutoPlayNextWithSupplementFilter:(BOOL)filter { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)playEnvironmentFilterWithPlaybackProgressCheck:(BOOL)check { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)iPhoneSupplementFilter { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+// 纯净模式会拦截自动连播，这里放行。
+%group DKFeedAutoPlayPureMode
+%hook AWEAwemeInnerIPhoneAutoPlayController
+- (BOOL)blockAutoPlayInPureMode { return DKFeedAutoPlayOn() ? NO : %orig; }
+%end
+%end
+
+// 详情页 / 个人主页作品。
+%group DKFeedAutoPlayDetail
+%hook AWEAwemeDetailTableViewController
+- (BOOL)hasIphoneAutoPlaySwitch { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)isIphoneAutoPlayEnable { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)enableUserProfilePostAutoPlay { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+%group DKFeedAutoPlayDetailConfig
+%hook AWEAwemeDetailContainerPlayControlConfig
+- (BOOL)enableUserProfilePostAutoPlay { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+%group DKFeedAutoPlayDetailFeed
+%hook AWEDetailFeedAutoNextContainer
+- (BOOL)hasIphoneAutoPlaySwitch { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)isIphoneAutoPlayEnable { return DKFeedAutoPlayOn() ? YES : %orig; }
+- (BOOL)enableUserProfilePostAutoPlay { return DKFeedAutoPlayOn() ? YES : %orig; }
+%end
+%end
+
+%ctor {
+    DKSettingsRegister(DKKeyFeedAutoPlay, ^AWESettingItemModel *{
+        return DKMakeSwitch(DKKeyFeedAutoPlay, @"播完自动下一个",
+            @"接管抖音原生「自动连播」：当前视频播放结束后自动播放下一条。支持首页推荐、搜索与个人主页作品；关闭后恢复抖音原本设置。");
+    });
+
+    Class manager = NSClassFromString(@"AWEFeedIPhoneAutoPlayManager");
+    if (DKFeedAutoPlayHooksBool(manager, @selector(isAutoPlayOpen))) %init(DKFeedAutoPlayManager);
+
+    Class moduleService = NSClassFromString(@"AWEFeedModuleService");
+    if (DKFeedAutoPlayHooksBool(moduleService, @selector(getFeedIphoneAutoPlayState))) %init(DKFeedAutoPlayModule);
+
+    Class filter = NSClassFromString(@"AWEFeedAutoPlayController");
+    if (DKFeedAutoPlayHooksBool(filter, @selector(shouldAutoPlayNextWithSupplementFilter:))) %init(DKFeedAutoPlayFilter);
+
+    Class inner = NSClassFromString(@"AWEAwemeInnerIPhoneAutoPlayController");
+    if (DKFeedAutoPlayHooksBool(inner, @selector(blockAutoPlayInPureMode))) %init(DKFeedAutoPlayPureMode);
+
+    Class detail = NSClassFromString(@"AWEAwemeDetailTableViewController");
+    if (DKFeedAutoPlayHooksBool(detail, @selector(hasIphoneAutoPlaySwitch))) %init(DKFeedAutoPlayDetail);
+
+    Class detailConfig = NSClassFromString(@"AWEAwemeDetailContainerPlayControlConfig");
+    if (DKFeedAutoPlayHooksBool(detailConfig, @selector(enableUserProfilePostAutoPlay))) %init(DKFeedAutoPlayDetailConfig);
+
+    Class detailFeed = NSClassFromString(@"AWEDetailFeedAutoNextContainer");
+    if (DKFeedAutoPlayHooksBool(detailFeed, @selector(hasIphoneAutoPlaySwitch))) %init(DKFeedAutoPlayDetailFeed);
+}

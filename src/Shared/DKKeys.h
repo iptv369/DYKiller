@@ -203,6 +203,8 @@ static NSString *const DKKeyAudioVizStyle = @"DYKillerAudioVizStyle";
 
 #pragma mark - 功能组：播放体验
 
+// 播完自动下一个：接管抖音原生「自动连播」的开关判定。
+static NSString *const DKKeyFeedAutoPlay = @"DYKillerFeedAutoPlay";
 static NSString *const DKKeyDoubleTapOpenComment = @"DYKillerDoubleTapOpenComment";
 // 播放页长按左下昵称复制「@昵称」、长按文案复制作品完整文案。
 static NSString *const DKKeyLongPressCopyNickname = @"DYKillerLongPressCopyNickname";
