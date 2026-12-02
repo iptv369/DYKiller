@@ -174,7 +174,7 @@ static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
     if (DKFeedAutoPlayVisibleRatio(cell) < 0.9) return;
 
     __weak UIView *weakCell = cell;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!DKFeedAutoPlayOn()) return;
         UIView *c = weakCell;
         if (!c || !c.window) return;
