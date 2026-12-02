@@ -63,17 +63,12 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
 - (BOOL)isLive;
 @end
 
-@protocol DKFeedLiveIDHooks <NSObject>
-- (NSString *)liveId;
-@end
-
 @protocol DKFeedCachedModelHooks <NSObject>
 - (id)cachedCurrentCellModel;
 @end
 
 static char kDKFeedAutoPlayKickKey;
 static __weak UIViewController *gDKFeedAutoPlayController;
-static NSString *gDKFeedAutoPlayLastLiveID;
 static CFAbsoluteTime gDKFeedAutoPlayLastLiveAction;
 
 static UIViewController *DKFeedAutoPlayFindVC(UIViewController *from, Class target) {
@@ -95,16 +90,6 @@ static NSString *DKFeedAutoPlayItemID(id aweme) {
     if (!aweme || ![aweme respondsToSelector:@selector(itemID)]) return nil;
     id value = [(id<DKFeedAwemeIDHooks>)aweme itemID];
     return [value isKindOfClass:NSString.class] ? value : nil;
-}
-
-static NSString *DKFeedAutoPlayLiveID(id model) {
-    NSString *itemID = DKFeedAutoPlayItemID(model);
-    if (itemID.length > 0) return itemID;
-    if (model && [model respondsToSelector:@selector(liveId)]) {
-        id value = [(id<DKFeedLiveIDHooks>)model liveId];
-        if ([value isKindOfClass:NSString.class] && [value length] > 0) return value;
-    }
-    return nil;
 }
 
 static BOOL DKFeedAutoPlayScrollNext(UIViewController *controller) {
@@ -192,19 +177,9 @@ static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
         }
         if (!live) return;
 
-        id liveModel = nil;
-        if (vc && [vc respondsToSelector:@selector(cachedCurrentCellModel)]) {
-            liveModel = [(id<DKFeedCachedModelHooks>)vc cachedCurrentCellModel];
-        }
-        NSString *liveID = DKFeedAutoPlayLiveID(liveModel);
-        if (liveID.length > 0) {
-            if ([liveID isEqualToString:gDKFeedAutoPlayLastLiveID]) return;
-            gDKFeedAutoPlayLastLiveID = [liveID copy];
-        } else {
-            CFAbsoluteTime actionNow = CFAbsoluteTimeGetCurrent();
-            if (actionNow - gDKFeedAutoPlayLastLiveAction < 0.5) return;
-            gDKFeedAutoPlayLastLiveAction = actionNow;
-        }
+        CFAbsoluteTime actionNow = CFAbsoluteTimeGetCurrent();
+        if (actionNow - gDKFeedAutoPlayLastLiveAction < 0.6) return;
+        gDKFeedAutoPlayLastLiveAction = actionNow;
 
         UIViewController *controller = DKFeedAutoPlayFindVC(vc, NSClassFromString(@"AWEFeedIPhoneAutoPlayController"));
         BOOL scrolled = NO;
