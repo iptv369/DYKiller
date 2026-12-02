@@ -20,7 +20,13 @@
 @class AWEAwemeDetailContainerPlayControlConfig;
 @class AWEDetailFeedAutoNextContainer;
 
-extern BOOL DKCommentFullPanelOnScreen(void);
+#ifdef __cplusplus
+extern "C" {
+#endif
+BOOL DKCommentFullPanelOnScreen(void);
+#ifdef __cplusplus
+}
+#endif
 
 static BOOL DKFeedAutoPlayOn(void) {
     return DKPrefBool(DKKeyFeedAutoPlay);
