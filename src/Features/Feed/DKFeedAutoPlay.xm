@@ -170,8 +170,6 @@ static CGFloat DKFeedAutoPlayVisibleRatio(UIView *cell) {
 // 直播 cell 开始播放/显示时，确认它在屏幕中间后直接跳过。
 static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
     if (!DKFeedAutoPlayOn() || !cell) return;
-    // 滑动过程中不开始计时，必须等直播卡片基本居中。
-    if (DKFeedAutoPlayVisibleRatio(cell) < 0.9) return;
 
     __weak UIView *weakCell = cell;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
