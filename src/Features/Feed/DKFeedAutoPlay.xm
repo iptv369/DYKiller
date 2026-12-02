@@ -59,9 +59,22 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
 - (NSString *)itemID;
 @end
 
+@protocol DKFeedLiveModelHooks <NSObject>
+- (BOOL)isLive;
+@end
+
+@protocol DKFeedLiveIDHooks <NSObject>
+- (NSString *)liveId;
+@end
+
+@protocol DKFeedCachedModelHooks <NSObject>
+- (id)cachedCurrentCellModel;
+@end
+
 static char kDKFeedAutoPlayKickKey;
-static char kDKFeedAutoPlayLiveCellKey;
 static __weak UIViewController *gDKFeedAutoPlayController;
+static NSString *gDKFeedAutoPlayLastLiveID;
+static CFAbsoluteTime gDKFeedAutoPlayLastLiveAction;
 
 static UIViewController *DKFeedAutoPlayFindVC(UIViewController *from, Class target) {
     if (!target) return nil;
@@ -82,6 +95,16 @@ static NSString *DKFeedAutoPlayItemID(id aweme) {
     if (!aweme || ![aweme respondsToSelector:@selector(itemID)]) return nil;
     id value = [(id<DKFeedAwemeIDHooks>)aweme itemID];
     return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+static NSString *DKFeedAutoPlayLiveID(id model) {
+    NSString *itemID = DKFeedAutoPlayItemID(model);
+    if (itemID.length > 0) return itemID;
+    if (model && [model respondsToSelector:@selector(liveId)]) {
+        id value = [(id<DKFeedLiveIDHooks>)model liveId];
+        if ([value isKindOfClass:NSString.class] && [value length] > 0) return value;
+    }
+    return nil;
 }
 
 static BOOL DKFeedAutoPlayScrollNext(UIViewController *controller) {
@@ -116,13 +139,38 @@ static UIViewController *DKFeedAutoPlayVCForTable(UITableView *table) {
     return nil;
 }
 
+static BOOL DKFeedAutoPlayModelIsLive(id model) {
+    if (!model) return NO;
+    if ([model respondsToSelector:@selector(isLive)] && [(id<DKFeedLiveModelHooks>)model isLive]) return YES;
+    NSString *cls = NSStringFromClass([model class]);
+    if ([cls containsString:@"Live"] && ![cls containsString:@"LivePhoto"]) return YES;
+    return NO;
+}
+
+static BOOL DKFeedAutoPlayIsLiveCell(UIView *cell) {
+    if (!cell) return NO;
+    NSString *cls = NSStringFromClass(cell.class);
+    if ([cls containsString:@"Live"] && ![cls containsString:@"LivePhoto"]) return YES;
+
+    NSArray<NSString *> *keys = @[@"model", @"aweme", @"awemeModel", @"itemModel", @"feedModel", @"cellModel", @"data"];
+    for (NSString *key in keys) {
+        @try {
+            id model = [cell valueForKey:key];
+            if (DKFeedAutoPlayModelIsLive(model)) return YES;
+            if (model) {
+                @try {
+                    id inner = [model valueForKey:@"aweme"];
+                    if (DKFeedAutoPlayModelIsLive(inner)) return YES;
+                } @catch (...) {}
+            }
+        } @catch (...) {}
+    }
+    return NO;
+}
+
 // 直播 cell 开始播放/显示时，确认它在屏幕中间后直接跳过。
 static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
     if (!DKFeedAutoPlayOn() || !cell) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    NSNumber *last = objc_getAssociatedObject(cell, &kDKFeedAutoPlayLiveCellKey);
-    if (last && now - last.doubleValue < 1.0) return;
-    objc_setAssociatedObject(cell, &kDKFeedAutoPlayLiveCellKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     __weak UIView *weakCell = cell;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -137,6 +185,27 @@ static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
         if (CGRectIsNull(overlap) || CGRectGetHeight(overlap) < CGRectGetHeight(cellRect) * 0.5) return;
 
         UIViewController *vc = DKFeedAutoPlayVCForTable(table);
+        BOOL live = DKFeedAutoPlayIsLiveCell(c);
+        if (!live && vc && [vc respondsToSelector:@selector(cachedCurrentCellModel)]) {
+            id model = [(id<DKFeedCachedModelHooks>)vc cachedCurrentCellModel];
+            live = DKFeedAutoPlayModelIsLive(model);
+        }
+        if (!live) return;
+
+        id liveModel = nil;
+        if (vc && [vc respondsToSelector:@selector(cachedCurrentCellModel)]) {
+            liveModel = [(id<DKFeedCachedModelHooks>)vc cachedCurrentCellModel];
+        }
+        NSString *liveID = DKFeedAutoPlayLiveID(liveModel);
+        if (liveID.length > 0) {
+            if ([liveID isEqualToString:gDKFeedAutoPlayLastLiveID]) return;
+            gDKFeedAutoPlayLastLiveID = [liveID copy];
+        } else {
+            CFAbsoluteTime actionNow = CFAbsoluteTimeGetCurrent();
+            if (actionNow - gDKFeedAutoPlayLastLiveAction < 0.5) return;
+            gDKFeedAutoPlayLastLiveAction = actionNow;
+        }
+
         UIViewController *controller = DKFeedAutoPlayFindVC(vc, NSClassFromString(@"AWEFeedIPhoneAutoPlayController"));
         BOOL scrolled = NO;
         if (controller) {
@@ -160,6 +229,24 @@ static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
         NSIndexPath *next = [NSIndexPath indexPathForRow:nextRow inSection:indexPath.section];
         [table scrollToRowAtIndexPath:next atScrollPosition:UITableViewScrollPositionTop animated:YES];
     });
+}
+
+static UITableView *DKFeedAutoPlayFindTable(UIView *view) {
+    if (!view) return nil;
+    if ([view isKindOfClass:UITableView.class]) return (UITableView *)view;
+    for (UIView *subview in view.subviews) {
+        UITableView *table = DKFeedAutoPlayFindTable(subview);
+        if (table) return table;
+    }
+    return nil;
+}
+
+static void DKFeedAutoPlayHandleCenterCell(UITableView *table) {
+    if (!table) return;
+    CGPoint center = CGPointMake(CGRectGetMidX(table.bounds), table.contentOffset.y + CGRectGetMidY(table.bounds));
+    NSIndexPath *indexPath = [table indexPathForRowAtPoint:center];
+    UITableViewCell *cell = indexPath ? [table cellForRowAtIndexPath:indexPath] : nil;
+    if (cell) DKFeedAutoPlayHandleLiveCell(cell);
 }
 
 // 原生自动连播的收尾动作：先让它自己翻页；如果它没翻，再直接调 feed 的 scrollToNextVideo。
@@ -327,6 +414,41 @@ static void DKFeedAutoPlayKick(UIViewController *playerVC) {
 %end
 %end
 
+// 首页 feed 的通用入口：任何 cell 显示时都先登记，延迟后再判断是不是直播。
+%group DKFeedAutoPlayFeedCell
+%hook AWEFeedTableViewController
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    %orig;
+    DKFeedAutoPlayHandleLiveCell(cell);
+}
+- (void)pi_tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    %orig;
+    DKFeedAutoPlayHandleLiveCell(cell);
+}
+%end
+%end
+
+// 滚动停稳后检查屏幕中间的 cell，避免 willDisplay 在预加载阶段判断不到直播。
+%group DKFeedAutoPlayScrollEnd
+%hook AWEFeedTableViewController
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    %orig;
+    UITableView *table = [scrollView isKindOfClass:UITableView.class] ? (UITableView *)scrollView : DKFeedAutoPlayFindTable(((UIViewController *)(id)self).view);
+    DKFeedAutoPlayHandleCenterCell(table);
+}
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
+    %orig;
+    UITableView *table = [scrollView isKindOfClass:UITableView.class] ? (UITableView *)scrollView : DKFeedAutoPlayFindTable(((UIViewController *)(id)self).view);
+    DKFeedAutoPlayHandleCenterCell(table);
+}
+- (void)pi_onScrollDidEnd {
+    %orig;
+    UITableView *table = DKFeedAutoPlayFindTable(((UIViewController *)(id)self).view);
+    DKFeedAutoPlayHandleCenterCell(table);
+}
+%end
+%end
+
 %ctor {
     DKSettingsRegister(DKKeyFeedAutoPlay, ^AWESettingItemModel *{
         return DKMakeSwitch(DKKeyFeedAutoPlay, @"播完自动下一个",
@@ -365,4 +487,8 @@ static void DKFeedAutoPlayKick(UIViewController *playerVC) {
 
     Class formatLiveCell = NSClassFromString(@"AWEFormatLiveFeedCell");
     if (class_getInstanceMethod(formatLiveCell, @selector(play))) %init(DKFeedAutoPlayFormatLiveCell);
+
+    Class feedTable = NSClassFromString(@"AWEFeedTableViewController");
+    if (class_getInstanceMethod(feedTable, @selector(tableView:willDisplayCell:forRowAtIndexPath:))) %init(DKFeedAutoPlayFeedCell);
+    if (class_getInstanceMethod(feedTable, @selector(scrollViewDidEndDecelerating:))) %init(DKFeedAutoPlayScrollEnd);
 }
