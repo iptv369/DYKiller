@@ -10,13 +10,17 @@
 #import "DKSettings.h"
 #import "DKUtils.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 @class AWEFeedIPhoneAutoPlayManager;
+@class AWEFeedIPhoneAutoPlayController;
 @class AWEFeedModuleService;
 @class AWEFeedAutoPlayController;
 @class AWEAwemeInnerIPhoneAutoPlayController;
 @class AWEAwemeDetailContainerPlayControlConfig;
 @class AWEDetailFeedAutoNextContainer;
+
+extern BOOL DKCommentFullPanelOnScreen(void);
 
 static BOOL DKFeedAutoPlayOn(void) {
     return DKPrefBool(DKKeyFeedAutoPlay);
@@ -29,6 +33,113 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
     char type[8] = {0};
     method_getReturnType(method, type, sizeof(type));
     return type[0] == 'B' || type[0] == 'c';
+}
+
+@protocol DKFeedAutoPlayControllerHooks <NSObject>
+- (BOOL)checkIsUserInteracting;
+- (BOOL)checkIsOtherPopupsShow;
+- (BOOL)autoPlayScrollToNext;
+- (id)getCurrentAweme;
+@end
+
+@protocol DKFeedTableAutoNextHooks <NSObject>
+- (void)scrollToNextVideo;
+@end
+
+@protocol DKFeedAwemeIDHooks <NSObject>
+- (NSString *)itemID;
+@end
+
+static char kDKFeedAutoPlayKickKey;
+static __weak UIViewController *gDKFeedAutoPlayController;
+
+static UIViewController *DKFeedAutoPlayFindVC(UIViewController *from, Class target) {
+    if (!target) return nil;
+    UIViewController *vc = from;
+    while (vc) {
+        NSMutableArray<UIViewController *> *queue = [NSMutableArray arrayWithObject:vc];
+        for (NSUInteger i = 0; i < queue.count; i++) {
+            UIViewController *node = queue[i];
+            if ([node isKindOfClass:target]) return node;
+            [queue addObjectsFromArray:node.childViewControllers];
+        }
+        vc = vc.parentViewController;
+    }
+    return nil;
+}
+
+static NSString *DKFeedAutoPlayItemID(id aweme) {
+    if (!aweme || ![aweme respondsToSelector:@selector(itemID)]) return nil;
+    id value = [(id<DKFeedAwemeIDHooks>)aweme itemID];
+    return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+// 原生自动连播的收尾动作：先让它自己翻页；如果它没翻，再直接调 feed 的 scrollToNextVideo。
+static void DKFeedAutoPlayKick(UIViewController *playerVC) {
+    if (!DKFeedAutoPlayOn() || !playerVC) return;
+    if (!playerVC.view.window) return;
+    if (playerVC.view.hidden || playerVC.view.alpha < 0.01) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (DKCommentFullPanelOnScreen()) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSNumber *last = objc_getAssociatedObject(playerVC, &kDKFeedAutoPlayKickKey);
+    if (last && now - last.doubleValue < 1.2) return;
+    objc_setAssociatedObject(playerVC, &kDKFeedAutoPlayKickKey, @(now), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    Class controllerClass = NSClassFromString(@"AWEFeedIPhoneAutoPlayController");
+    UIViewController *controller = DKFeedAutoPlayFindVC(playerVC, controllerClass);
+    if (!controller) {
+        controller = DKFeedAutoPlayFindVC(playerVC, NSClassFromString(@"AWEAwemeInnerIPhoneAutoPlayController"));
+    }
+    if (!controller) {
+        UIViewController *recent = gDKFeedAutoPlayController;
+        if ([recent isKindOfClass:UIViewController.class] && [recent isKindOfClass:controllerClass] && recent.view.window) {
+            controller = recent;
+        }
+    }
+    UIViewController *table = DKFeedAutoPlayFindVC(playerVC, NSClassFromString(@"AWEFeedTableViewController"));
+    if (!controller && !table) return;
+
+    id<DKFeedAutoPlayControllerHooks> hooks = (id<DKFeedAutoPlayControllerHooks>)controller;
+    id beforeAweme = [hooks respondsToSelector:@selector(getCurrentAweme)] ? [hooks getCurrentAweme] : nil;
+    NSString *beforeID = DKFeedAutoPlayItemID(beforeAweme);
+
+    __weak UIViewController *weakController = controller;
+    __weak UIViewController *weakTable = table;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!DKFeedAutoPlayOn()) return;
+        UIViewController *c = weakController;
+        UIViewController *t = weakTable;
+
+        if (c) {
+            if (!c.view.window) return;
+            id<DKFeedAutoPlayControllerHooks> h = (id<DKFeedAutoPlayControllerHooks>)c;
+            if ([h respondsToSelector:@selector(checkIsUserInteracting)] && [h checkIsUserInteracting]) return;
+            if ([h respondsToSelector:@selector(checkIsOtherPopupsShow)] && [h checkIsOtherPopupsShow]) return;
+
+            BOOL changed = NO;
+            if ([h respondsToSelector:@selector(getCurrentAweme)]) {
+                id after = [h getCurrentAweme];
+                NSString *afterID = DKFeedAutoPlayItemID(after);
+                if (beforeID && afterID) changed = ![beforeID isEqualToString:afterID];
+                else changed = (after != nil && after != beforeAweme);
+            }
+            if (changed) return;
+
+            if ([h respondsToSelector:@selector(autoPlayScrollToNext)]) {
+                if (![h autoPlayScrollToNext] && t && [t respondsToSelector:@selector(scrollToNextVideo)]) {
+                    [(id<DKFeedTableAutoNextHooks>)t scrollToNextVideo];
+                }
+                return;
+            }
+        }
+
+        if (t && [t respondsToSelector:@selector(scrollToNextVideo)]) {
+            [(id<DKFeedTableAutoNextHooks>)t scrollToNextVideo];
+        }
+    });
 }
 
 // 首页推荐 / 搜索：自动连播的总开关与入口判定。
@@ -88,6 +199,34 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
 %end
 %end
 
+// 记录当前可见的自动连播控制器，循环回调找不到层级时用它兜底。
+%group DKFeedAutoPlayLifecycle
+%hook AWEFeedIPhoneAutoPlayController
+- (void)viewDidLoad {
+    %orig;
+    UIViewController *vc = (UIViewController *)(id)self;
+    if ([vc isKindOfClass:UIViewController.class]) gDKFeedAutoPlayController = vc;
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    UIViewController *vc = (UIViewController *)(id)self;
+    if ([vc isKindOfClass:UIViewController.class] && vc.view.window) {
+        gDKFeedAutoPlayController = vc;
+    }
+}
+%end
+%end
+
+// 单遍播完回调：原生链路没触发时，直接调用自动连播的翻页动作。
+%group DKFeedAutoPlayLoop
+%hook AWEPlayVideoViewController
+- (void)playerWillLoopPlaying:(id)player {
+    %orig;
+    DKFeedAutoPlayKick(self);
+}
+%end
+%end
+
 %ctor {
     DKSettingsRegister(DKKeyFeedAutoPlay, ^AWESettingItemModel *{
         return DKMakeSwitch(DKKeyFeedAutoPlay, @"播完自动下一个",
@@ -114,4 +253,10 @@ static BOOL DKFeedAutoPlayHooksBool(Class cls, SEL selector) {
 
     Class detailFeed = NSClassFromString(@"AWEDetailFeedAutoNextContainer");
     if (DKFeedAutoPlayHooksBool(detailFeed, @selector(hasIphoneAutoPlaySwitch))) %init(DKFeedAutoPlayDetailFeed);
+
+    Class lifecycle = NSClassFromString(@"AWEFeedIPhoneAutoPlayController");
+    if (class_getInstanceMethod(lifecycle, @selector(viewDidAppear:))) %init(DKFeedAutoPlayLifecycle);
+
+    Class loop = NSClassFromString(@"AWEPlayVideoViewController");
+    if (class_getInstanceMethod(loop, @selector(playerWillLoopPlaying:))) %init(DKFeedAutoPlayLoop);
 }
