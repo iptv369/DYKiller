@@ -153,9 +153,25 @@ static BOOL DKFeedAutoPlayIsLiveCell(UIView *cell) {
     return NO;
 }
 
+static CGFloat DKFeedAutoPlayVisibleRatio(UIView *cell) {
+    UIView *view = cell.superview;
+    while (view && ![view isKindOfClass:UITableView.class] && ![view isKindOfClass:UICollectionView.class]) {
+        view = view.superview;
+    }
+    if (!view) return 0;
+    UIScrollView *scrollView = (UIScrollView *)view;
+    CGRect cellRect = [cell convertRect:cell.bounds toView:scrollView];
+    CGRect visible = CGRectMake(0, scrollView.contentOffset.y, scrollView.bounds.size.width, scrollView.bounds.size.height);
+    CGRect overlap = CGRectIntersection(cellRect, visible);
+    if (CGRectIsNull(overlap) || CGRectGetHeight(cellRect) <= 0) return 0;
+    return CGRectGetHeight(overlap) / CGRectGetHeight(cellRect);
+}
+
 // 直播 cell 开始播放/显示时，确认它在屏幕中间后直接跳过。
 static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
     if (!DKFeedAutoPlayOn() || !cell) return;
+    // 滑动过程中不开始计时，必须等直播卡片基本居中。
+    if (DKFeedAutoPlayVisibleRatio(cell) < 0.9) return;
 
     __weak UIView *weakCell = cell;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -164,10 +180,7 @@ static void DKFeedAutoPlayHandleLiveCell(UIView *cell) {
         if (!c || !c.window) return;
         UITableView *table = DKFeedAutoPlayTableForCell(c);
         if (!table) return;
-        CGRect cellRect = [c convertRect:c.bounds toView:table];
-        CGRect visible = CGRectMake(0, table.contentOffset.y, table.bounds.size.width, table.bounds.size.height);
-        CGRect overlap = CGRectIntersection(cellRect, visible);
-        if (CGRectIsNull(overlap) || CGRectGetHeight(overlap) < CGRectGetHeight(cellRect) * 0.5) return;
+        if (DKFeedAutoPlayVisibleRatio(c) < 0.5) return;
 
         UIViewController *vc = DKFeedAutoPlayVCForTable(table);
         BOOL live = DKFeedAutoPlayIsLiveCell(c);
